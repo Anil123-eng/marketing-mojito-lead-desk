@@ -3,10 +3,25 @@ import { createApp } from '../server/app.js';
 import { createMailer } from '../server/lib/mailer.js';
 
 // Starts the API on a random port with a fresh in-memory database.
-export async function startTestServer({ clock } = {}) {
-  const db = openDb(':memory:');
-  migrate(db);
-  const app = createApp({ db, mailer: createMailer(db, { delayMs: 5 }), clock });
+export async function startTestServer({ clock, db: providedDb, mailer: providedMailer, trackQueries = false } = {}) {
+  const db = providedDb ?? openDb(':memory:');
+  if (!providedDb) migrate(db);
+  let queryCount = 0;
+  const appDb = trackQueries
+    ? new Proxy(db, {
+        get(target, property) {
+          if (property === 'prepare') {
+            return (...args) => {
+              queryCount += 1;
+              return target.prepare(...args);
+            };
+          }
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      })
+    : db;
+  const app = createApp({ db: appDb, mailer: providedMailer ?? createMailer(db, { delayMs: 5 }), clock });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, () => resolve(s));
   });
@@ -21,7 +36,13 @@ export async function startTestServer({ clock } = {}) {
     return { status: res.status, body: await res.json().catch(() => null) };
   }
 
-  return { db, request, close: () => new Promise((r) => server.close(r)) };
+  return {
+    db,
+    request,
+    get queryCount() { return queryCount; },
+    resetQueryCount() { queryCount = 0; },
+    close: () => new Promise((r) => server.close(r)),
+  };
 }
 
 export function addUser(db, { id, role, team }) {
